@@ -47,10 +47,26 @@ def upload_file():
 
     try:
         # Read CSV file using pandas
-        # stream the file into pandas
         stream = io.StringIO(file.stream.read().decode("UTF8"), newline=None)
         df = pd.read_csv(stream)
         
+        # --- NEW FIX: Schema Mapper ---
+        # Map the incoming retail_sales_big_dataset columns to the system's expected columns
+        column_mapping = {
+            'Order_ID': 'OrderID',
+            'Order_Date': 'Date',
+            'Customer_ID': 'Customer',
+            'Product_Name': 'Product',
+            'Product_Category': 'Category',
+            'Sales': 'TotalSales'
+        }
+        df = df.rename(columns=column_mapping)
+        
+        # The new CSV doesn't have UnitPrice, so we calculate it dynamically
+        if 'UnitPrice' not in df.columns and 'TotalSales' in df.columns and 'Quantity' in df.columns:
+            # Calculate UnitPrice, avoiding division by zero
+            df['UnitPrice'] = np.where(df['Quantity'] > 0, df['TotalSales'] / df['Quantity'], 0.0)
+
         # 4. Data Preprocessing
         # Validate required columns
         required_columns = ['OrderID', 'Date', 'Customer', 'Product', 'Category', 'Region', 'Quantity', 'UnitPrice', 'TotalSales']
@@ -77,8 +93,7 @@ def upload_file():
         # Recalculate TotalSales just to be sure if there was an error in CSV
         df.loc[df['TotalSales'] == 0, 'TotalSales'] = df['Quantity'] * df['UnitPrice']
 
-        # Store uploaded data in DB (handle chunking for large datasets)
-        # We replace the table for the sake of the dashboard demo
+        # Store uploaded data in DB 
         df.to_sql(TABLE_NAME, con=engine, if_exists='replace', index=False, chunksize=10000)
         
         return jsonify({
@@ -214,7 +229,7 @@ def filter_options():
 @app.route('/sales-forecast', methods=['GET'])
 def sales_forecast():
     try:
-        # Group by month and sum sales, similar to monthly_trends
+        # Group by month and sum sales
         query = "SELECT SUBSTR(Date, 1, 7) as month, SUM(TotalSales) as total_sales FROM sales_data"
         query = build_filter_query(query, request.args)
         query += " GROUP BY SUBSTR(Date, 1, 7) ORDER BY month ASC"
@@ -226,9 +241,9 @@ def sales_forecast():
         # Convert month to datetime for easier extrapolation
         df['month_dt'] = pd.to_datetime(df['month'] + '-01')
         
-        # We need continuous numeric x for polyfit. We can use months since first date
+        # --- THE FIX: Safe month calculation without using numpy timedelta ---
         min_date = df['month_dt'].min()
-        df['month_num'] = ((df['month_dt'] - min_date) / np.timedelta64(1, 'M')).astype(int)
+        df['month_num'] = (df['month_dt'].dt.year - min_date.year) * 12 + (df['month_dt'].dt.month - min_date.month)
         
         x = df['month_num'].values
         y = df['total_sales'].values
@@ -262,6 +277,7 @@ def sales_forecast():
         
         return jsonify(result.to_dict('records'))
     except Exception as e:
+        print(f"Forecast Error: {e}") # Added print for easier debugging
         return jsonify({'error': str(e)}), 500
 
 if __name__ == '__main__':
